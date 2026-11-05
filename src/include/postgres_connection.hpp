@@ -143,6 +143,8 @@ public:
 	//! already received, that detects the connection closed by the server (for example a terminated backend)
 	bool IsAliveNoRoundTrip();
 	void Reset(const std::string &health_check_query);
+	//! Notes that a named statement was closed on this connection. Requires connection_lock to be held
+	void NoteStatementClosed();
 
 	string GetDSN() {
 		return dsn;
@@ -220,6 +222,10 @@ private:
 	                    const PostgresParameters &params = PostgresParameters(), int format = 0,
 	                    bool interruptible = true);
 	bool PingServerInternal(const std::string &health_check_query);
+	//! Whether the connection can be returned to the pool without running DISCARD ALL
+	bool CanSkipReset(PGconn *conn) const;
+	//! Notes the statements sent on this connection, so that a reset can tell whether they changed the session
+	void NoteStatements(const string &sql);
 
 	// the function below must be called without connection_lock held
 
@@ -238,6 +244,10 @@ private:
 	idx_t last_stream = 0;
 	//! Whether AbortStream has cancelled a command, see ResetStreamCancelled
 	bool stream_cancelled = false;
+	//! Whether a statement may have changed the session beyond its transaction, such as a SET or a temporary table
+	bool session_changed = false;
+	//! The named statements prepared on this connection and not closed yet
+	idx_t open_statements = 0;
 };
 
 //! Result of a query that is read from the server in chunks of rows, see PostgresConnection::QueryStream.

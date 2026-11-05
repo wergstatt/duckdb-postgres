@@ -14,6 +14,8 @@
 #include "postgres_logging.hpp"
 #include "postgres_prepared_statement.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 static bool debug_postgres_print_queries = false;
@@ -36,6 +38,8 @@ PostgresConnection::~PostgresConnection() {
 PostgresConnection::PostgresConnection(PostgresConnection &&other) noexcept {
 	lock_guard<mutex> guard(other.connection_lock);
 	std::swap(connection, other.connection);
+	std::swap(session_changed, other.session_changed);
+	std::swap(open_statements, other.open_statements);
 	std::swap(dsn, other.dsn);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
@@ -50,6 +54,8 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
 	lock_guard<mutex> guard(connection_lock, std::adopt_lock);
 	lock_guard<mutex> other_guard(other.connection_lock, std::adopt_lock);
 	std::swap(connection, other.connection);
+	std::swap(session_changed, other.session_changed);
+	std::swap(open_statements, other.open_statements);
 	std::swap(dsn, other.dsn);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
@@ -190,6 +196,8 @@ void PostgresConnection::CloseInternal() {
 	connection = nullptr;
 	active_stream = 0;
 	stream_cancelled = false;
+	session_changed = false;
+	open_statements = 0;
 }
 
 void PostgresConnection::ThrowInterrupted(optional_ptr<ClientContext> context) {
@@ -480,6 +488,7 @@ unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<Cl
 		lock_guard<mutex> guard(connection_lock);
 		PrepareForCommand(context);
 		PGconn *conn = GetConn();
+		NoteStatements(query);
 		int sent;
 		if (params.Empty() && format == 0) {
 			sent = PQsendQuery(conn, query.c_str());
@@ -507,6 +516,7 @@ unique_ptr<PostgresResultStream> PostgresConnection::QueryStmtStream(optional_pt
 		lock_guard<mutex> guard(connection_lock);
 		PrepareForCommand(context);
 		PGconn *conn = GetConn();
+		NoteStatements(query);
 		int sent = PQsendQueryPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
 		                               params.Formats(), format);
 		stream = BeginStream(context, sent,
@@ -597,6 +607,7 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
 	int64_t start_time = CurrentTimeMillis();
 
 	PGconn *conn = GetConn();
+	NoteStatements(query);
 	int sent;
 	if (params.Empty() && format == 0) {
 		sent = PQsendQuery(conn, query.c_str());
@@ -676,6 +687,7 @@ unique_ptr<PostgresResult> PostgresConnection::QueryStmt(optional_ptr<ClientCont
 	lock_guard<mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	PGconn *conn = GetConn();
+	NoteStatements(query);
 	int sent = PQsendQueryPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
 	                               params.Formats(), format);
 	PGresult *result;
@@ -710,6 +722,7 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
 	int64_t start_time = CurrentTimeMillis();
 	lock_guard<mutex> guard(connection_lock);
 	PrepareForCommand(context);
+	NoteStatements(queries);
 	auto res = PQsendQuery(GetConn(), queries.c_str());
 	if (res == 0) {
 		throw std::runtime_error("Failed to execute query: " + string(PQerrorMessage(GetConn())));
@@ -758,13 +771,21 @@ PGresult *PostgresConnection::Prepare(ClientContext &context, const string &stmt
 		return nullptr;
 	}
 	try {
-		return GetLastResult(context);
+		PGresult *res = GetLastResult(context);
+		bool prepared_named = !stmt_name.empty() && res && PQresultStatus(res) == PGRES_COMMAND_OK;
+		if (prepared_named) {
+			open_statements++;
+		}
+		return res;
 	} catch (...) {
 		// the query was interrupted. If the server has prepared the statement before the cancel request arrived,
 		// the statement exists and nothing is going to close it: its result was discarded. Closing a statement
 		// that does not exist is not an error
 		if (connection && !stmt_name.empty()) {
 			PostgresResult close_result(PQclosePrepared(connection, stmt_name.c_str()));
+			if (!close_result.res || PQresultStatus(close_result.res) != PGRES_COMMAND_OK) {
+				session_changed = true;
+			}
 		}
 		throw;
 	}
@@ -851,13 +872,26 @@ bool PostgresConnection::PipelinePrepareAndDescribe(ClientContext &context, vect
 		}
 	}
 
-	if (!connection || !synced || !PQexitPipelineMode(conn) || state.cancelled) {
+	bool pipeline_failed = !connection || !synced || !PQexitPipelineMode(conn) || state.cancelled;
+	if (pipeline_failed) {
 		// the results are incomplete and the connection is broken: report its error. A connection that is still in
 		// pipeline mode fails every further query, so it is never used as if nothing happened, and the pool
 		// resets it when it is returned
 		for (auto &command : commands) {
 			command.prepare_result.reset();
 			command.describe_result.reset();
+		}
+		if (connection && !state.cancelled) {
+			// a named statement may have been prepared before the failure, or the connection is still in pipeline mode
+			session_changed = true;
+		}
+	} else {
+		for (auto &command : commands) {
+			bool prepared_named = !command.name.empty() && command.prepare_result &&
+			                      PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK;
+			if (prepared_named) {
+				open_statements++;
+			}
 		}
 	}
 	if (state.cancelled) {
@@ -866,8 +900,13 @@ bool PostgresConnection::PipelinePrepareAndDescribe(ClientContext &context, vect
 			for (auto &command : commands) {
 				if (!command.name.empty()) {
 					PostgresResult close_result(PQclosePrepared(connection, command.name.c_str()));
+					if (!close_result.res || PQresultStatus(close_result.res) != PGRES_COMMAND_OK) {
+						session_changed = true;
+					}
 				}
 			}
+		} else if (connection) {
+			session_changed = true;
 		}
 		ThrowInterrupted(context);
 	}
@@ -998,6 +1037,7 @@ bool PostgresConnection::PingServerInternal(const std::string &health_check_quer
 	if (health_check_query.empty()) {
 		return true;
 	}
+	NoteStatements(health_check_query);
 	PGresult *res = PQexec(conn, health_check_query.c_str());
 	PostgresResult res_holder(res);
 	return PQresultStatus(res) == PGRES_TUPLES_OK;
@@ -1050,16 +1090,144 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
 		PGresult *res = PQexec(conn, "ROLLBACK");
 		PostgresResult res_holder(res);
 	}
+	if (CanSkipReset(conn)) {
+		return;
+	}
 	{
 		PGresult *res = PQexec(conn, "DISCARD ALL");
 		PostgresResult res_holder(res);
 		if (PQresultStatus(res) == PGRES_COMMAND_OK) {
+			session_changed = false;
+			open_statements = 0;
 			return;
 		}
 	}
 	PQreset(conn);
+	session_changed = false;
+	open_statements = 0;
 	if (!PingServerInternal(health_check_query)) {
 		throw InternalException("Connection reset failure");
+	}
+}
+
+bool PostgresConnection::CanSkipReset(PGconn *conn) const {
+	bool session_is_clean = !session_changed && open_statements == 0;
+	bool connection_is_ok = PQstatus(conn) == CONNECTION_OK;
+	bool outside_pipeline = PQpipelineStatus(conn) == PQ_PIPELINE_OFF;
+	bool transaction_is_idle = PQtransactionStatus(conn) == PQTRANS_IDLE;
+	return session_is_clean && connection_is_ok && outside_pipeline && transaction_is_idle;
+}
+
+//! The words of a text in upper case, split at anything but letters, digits and underscores
+static vector<string> Words(const string &text) {
+	vector<string> words;
+	idx_t start = 0;
+	for (idx_t i = 0; i <= text.size(); i++) {
+		bool is_word_char = i < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[i]) || text[i] == '_');
+		if (is_word_char) {
+			continue;
+		}
+		if (i > start) {
+			words.push_back(StringUtil::Upper(text.substr(start, i - start)));
+		}
+		start = i + 1;
+	}
+	return words;
+}
+
+//! Skips leading whitespace and whole `-- ...` line comments at the start of a query (before any semicolon or literal)
+static idx_t SkipLeadingLineComments(const string &sql) {
+	idx_t pos = 0;
+	while (pos < sql.size()) {
+		if (StringUtil::CharacterIsSpace(sql[pos])) {
+			pos++;
+			continue;
+		}
+		if (pos + 1 < sql.size() && sql[pos] == '-' && sql[pos + 1] == '-') {
+			auto newline = sql.find_first_of("\n\r", pos + 2);
+			pos = newline == string::npos ? sql.size() : newline + 1;
+			continue;
+		}
+		break;
+	}
+	return pos;
+}
+
+//! Whether a statement is `SET LOCAL ...` or `SET TRANSACTION ...` without a comment hiding the scope keyword
+//! or a dotted custom GUC name such as `SET local.foo = ...`
+static bool IsTransactionScopedSet(const string &statement, idx_t start, const vector<string> &words) {
+	if (words[0] != "SET" || words.size() < 2) {
+		return false;
+	}
+	if (start + 3 >= statement.size() || !StringUtil::CharacterIsSpace(statement[start + 3])) {
+		return false;
+	}
+	auto after_set = statement.find_first_not_of(" \t\n\r\f\v", start + 3);
+	if (after_set == string::npos || !StringUtil::CharacterIsAlpha(statement[after_set])) {
+		return false;
+	}
+	if (words[1] != "LOCAL" && words[1] != "TRANSACTION") {
+		return false;
+	}
+	auto after_scope = after_set + words[1].size();
+	return after_scope < statement.size() && StringUtil::CharacterIsSpace(statement[after_scope]);
+}
+
+//! Whether a word can change session state wherever it appears (temp objects, set_config, session advisory locks)
+static bool ChangesSessionWord(const string &word) {
+	static const unordered_set<string> CHANGING = {"TEMP",
+	                                               "TEMPORARY",
+	                                               "PG_TEMP",
+	                                               "SET_CONFIG",
+	                                               "PG_ADVISORY_LOCK",
+	                                               "PG_ADVISORY_LOCK_SHARED",
+	                                               "PG_TRY_ADVISORY_LOCK",
+	                                               "PG_TRY_ADVISORY_LOCK_SHARED"};
+	if (CHANGING.count(word) > 0) {
+		return true;
+	}
+	return StringUtil::StartsWith(word, "PG_TEMP_");
+}
+
+//! Whether the statements of a query leave the session as it was, so that DISCARD ALL has nothing to undo: no
+//! settings, temporary objects, session advisory locks, cursors or prepared statements that outlive the transaction.
+//! Anything unknown counts as a change. Literals and comments after the start of the query are not skipped: a
+//! semicolon or a word in them can only make a query count as a change, never hide one.
+static bool LeavesSessionUnchanged(const string &sql) {
+	// statements whose effects on the session end with the transaction
+	static const unordered_set<string> NEUTRAL = {
+	    "SELECT", "WITH",    "INSERT",   "UPDATE", "DELETE", "MERGE",   "COPY",      "BEGIN",  "START", "COMMIT",
+	    "END",    "ABORT",   "ROLLBACK", "VALUES", "TABLE",  "EXPLAIN", "CREATE",    "ALTER",  "DROP",  "LOCK",
+	    "VACUUM", "ANALYZE", "TRUNCATE", "GRANT",  "REVOKE", "COMMENT", "SAVEPOINT", "RELEASE"};
+	auto query_start = SkipLeadingLineComments(sql);
+	for (auto &statement : StringUtil::Split(sql.substr(query_start), ';')) {
+		auto start = statement.find_first_not_of(" \t\n\r\f\v");
+		if (start == string::npos) {
+			continue;
+		}
+		// a statement that starts with a comment or a parenthesis hides its kind
+		if (!StringUtil::CharacterIsAlpha(statement[start])) {
+			return false;
+		}
+		auto words = Words(statement);
+		bool set_local = IsTransactionScopedSet(statement, start, words);
+		if (!set_local && NEUTRAL.count(words[0]) == 0) {
+			return false;
+		}
+		if (std::any_of(words.begin(), words.end(), ChangesSessionWord)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PostgresConnection::NoteStatements(const string &sql) {
+	session_changed = session_changed || !LeavesSessionUnchanged(sql);
+}
+
+void PostgresConnection::NoteStatementClosed() {
+	if (open_statements > 0) {
+		open_statements--;
 	}
 }
 

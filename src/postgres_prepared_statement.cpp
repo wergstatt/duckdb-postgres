@@ -63,6 +63,7 @@ void PostgresPreparedStatement::Destroy(PostgresConnection &con) {
 		throw Exception(PostgresUtils::GetErrorInfo(close_result.res), ExceptionType::INVALID,
 		                StringUtil::Format("Failed to close prepared statement \"%s\": %s", name, string(error)));
 	}
+	con.NoteStatementClosed();
 }
 
 bool PostgresPreparedStatement::IsDestroyed() const {

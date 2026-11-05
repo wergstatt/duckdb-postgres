@@ -4,6 +4,7 @@
 
 #include "duckdb/planner/logical_operator.hpp"
 
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 
@@ -78,6 +79,11 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 		}
 
 		auto &bind_data = get.bind_data->Cast<PostgresBindData>();
+		if (bind_data.execute_in_bind) {
+			// the scan reads the result of the query that bind ran, it does not apply a limit to it
+			OptimizePostgresScanLimitPushdown(op->children[0]);
+			return;
+		}
 
 		string generated_limit_clause = "";
 		if (limit.limit_val.Type() != LimitNodeType::UNSET) {
@@ -105,6 +111,13 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 	}
 }
 
+static bool IsPlainExplain(const LogicalOperator &plan) {
+	if (plan.type != LogicalOperatorType::LOGICAL_EXPLAIN) {
+		return false;
+	}
+	return plan.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+}
+
 void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	using namespace dbconnector;
 	// look at query plan and check if we can find LIMIT/OFFSET to pushdown
@@ -117,10 +130,14 @@ void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logi
 		// no scans
 		return;
 	}
+	bool plain_explain = IsPlainExplain(*plan);
 	for (auto &entry : operators.scans) {
 		auto multiple_scans = entry.second.size() > 1;
 		for (auto &scan : entry.second) {
 			auto &bind_data = scan.get().bind_data->Cast<PostgresBindData>();
+			if (plain_explain) {
+				bind_data.DiscardBindResult();
+			}
 			// if there is a single scan in the plan we can always stream using the main thread
 			// if there is more than one scan we either (1) need to materialize, or (2) cannot use the main thread
 			if (multiple_scans) {

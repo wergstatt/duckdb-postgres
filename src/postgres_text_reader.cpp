@@ -15,11 +15,18 @@ PostgresTextReader::PostgresTextReader(ClientContext &context, PostgresConnectio
     : PostgresResultReader(con_p, column_ids, bind_data, prepared_statement), context(context) {
 }
 
+PostgresTextReader::PostgresTextReader(ClientContext &context, unique_ptr<PostgresResult> bind_result,
+                                       const vector<column_t> &column_ids, const PostgresBindData &bind_data)
+    : PostgresResultReader(column_ids, bind_data), context(context), result(std::move(bind_result)),
+      result_of_bind(true) {
+}
+
 PostgresTextReader::~PostgresTextReader() {
 	Reset();
 }
 
 void PostgresTextReader::BeginCopy(ClientContext &context, const string &sql) {
+	D_ASSERT(!result_of_bind);
 	result = Query(context, sql, 0);
 	row_offset = 0;
 }
@@ -408,13 +415,18 @@ PostgresReadResult PostgresTextReader::Read(DataChunk &output) {
 		for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
 			auto col_idx = column_ids[output_idx];
 			auto &out_vec = scan_chunk.data[output_idx];
-			if (result->IsNull(row_offset, output_idx)) {
+			auto result_idx = result_of_bind ? col_idx : output_idx;
+			if (result_of_bind && col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+				FlatVector::SetNull(out_vec, output_offset, true);
+				continue;
+			}
+			if (result->IsNull(row_offset, result_idx)) {
 				FlatVector::SetNull(out_vec, output_offset, true);
 				continue;
 			}
 			auto col_data = FlatVector::GetDataMutable<string_t>(out_vec);
 			col_data[output_offset] =
-			    StringVector::AddStringOrBlob(out_vec, result->GetStringRef(row_offset, output_idx));
+			    StringVector::AddStringOrBlob(out_vec, result->GetStringRef(row_offset, result_idx));
 		}
 	}
 	scan_chunk.SetChildCardinality(output_offset);

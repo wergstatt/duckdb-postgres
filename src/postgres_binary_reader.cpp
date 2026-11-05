@@ -20,18 +20,27 @@ PostgresBinaryReader::PostgresBinaryReader(PostgresConnection &con_p, const vect
 	}
 }
 
+PostgresBinaryReader::PostgresBinaryReader(unique_ptr<PostgresResult> bind_result, const vector<column_t> &column_ids,
+                                           const PostgresBindData &bind_data)
+    : PostgresResultReader(column_ids, bind_data), mode(PostgresBinaryReaderMode::PLAIN_QUERY),
+      parser(bind_data.types, bind_data.postgres_types, bind_data.type_config), result(std::move(bind_result)),
+      result_of_bind(true) {
+}
+
 PostgresBinaryReader::~PostgresBinaryReader() {
 	FreeBuffer();
 }
 
 void PostgresBinaryReader::BeginCopy(ClientContext &context, const string &sql) {
+	D_ASSERT(!result_of_bind);
 	if (mode == PostgresBinaryReaderMode::PLAIN_QUERY) {
 		this->result = Query(context, sql, 1);
 		this->row_offset = 0;
 	} else {
+		D_ASSERT(con);
 		// COPY does not use the statement, it must be closed before the connection enters the COPY state
 		DestroyPreparedStatement();
-		con.BeginCopyFrom(context, sql, PGRES_COPY_OUT);
+		con->BeginCopyFrom(context, sql, PGRES_COPY_OUT);
 		if (!FetchNextBuffer()) {
 			throw IOException("Failed to fetch header for COPY");
 		}
@@ -64,23 +73,24 @@ PostgresReadResult PostgresBinaryReader::ReadCopy(DataChunk &output) {
 }
 
 bool PostgresBinaryReader::FetchNextBuffer() {
-	auto conn_lock = con.Lock();
+	D_ASSERT(con);
+	auto conn_lock = con->Lock();
 	char *out_buffer;
-	int len = PQgetCopyData(con.GetConn(), &out_buffer, 0);
+	int len = PQgetCopyData(con->GetConn(), &out_buffer, 0);
 	auto new_buffer = data_ptr_cast(out_buffer);
 
 	// len -1 signals end
 	if (len == -1) {
 		// consume all available results
 		while (true) {
-			PostgresResult pg_res(PQgetResult(con.GetConn()));
+			PostgresResult pg_res(PQgetResult(con->GetConn()));
 			auto final_result = pg_res.res;
 			if (!final_result) {
 				break;
 			}
 			if (PQresultStatus(final_result) != PGRES_COMMAND_OK) {
 				throw IOException(PostgresUtils::GetErrorInfo(final_result), "Failed to fetch header for COPY: %s",
-				                  PostgresUtils::GetErrorMessage(final_result, con.GetConn()));
+				                  PostgresUtils::GetErrorMessage(final_result, con->GetConn()));
 			}
 		}
 		return false;
@@ -94,7 +104,7 @@ bool PostgresBinaryReader::FetchNextBuffer() {
 	// len -2 is error
 	// we expect at least 2 bytes in each message for the tuple count
 	if (!new_buffer || len < sizeof(int16_t)) {
-		throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(con.GetConn())));
+		throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(con->GetConn())));
 	}
 	parser.SetBuffer(buffer, len);
 	return true;
@@ -123,13 +133,19 @@ PostgresReadResult PostgresBinaryReader::ReadPlain(DataChunk &output) {
 			auto col_idx = column_ids[output_idx];
 			auto &out_vec = output.data[output_idx];
 
-			if (result->IsNull(row_offset, output_idx)) {
+			// the result of bind has all columns of the query; a scan query has only the projected ones
+			auto result_idx = result_of_bind ? col_idx : output_idx;
+			if (result_of_bind && col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+				FlatVector::SetNull(out_vec, output_offset, true);
+				continue;
+			}
+			if (result->IsNull(row_offset, result_idx)) {
 				FlatVector::SetNull(out_vec, output_offset, true);
 				continue;
 			}
 
 			// Obtain the raw binary data from the result cell
-			auto val = result->GetStringRef(row_offset, output_idx);
+			auto val = result->GetStringRef(row_offset, result_idx);
 			parser.SetBuffer(data_ptr_cast(val.GetDataWriteable()), val.GetSize());
 
 			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {

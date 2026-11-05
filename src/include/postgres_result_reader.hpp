@@ -26,13 +26,12 @@ struct PostgresResultReader {
 	explicit PostgresResultReader(PostgresConnection &con_p, const vector<column_t> &column_ids,
 	                              const PostgresBindData &bind_data,
 	                              optional_ptr<PostgresPreparedStatement> prepared_statement_p = nullptr)
-	    : con(con_p), column_ids(column_ids), bind_data(bind_data), prepared_statement(prepared_statement_p) {
+	    : con(&con_p), column_ids(column_ids), bind_data(bind_data), prepared_statement(prepared_statement_p) {
+	}
+	PostgresResultReader(const vector<column_t> &column_ids, const PostgresBindData &bind_data)
+	    : con(nullptr), column_ids(column_ids), bind_data(bind_data) {
 	}
 	virtual ~PostgresResultReader() = default;
-
-	PostgresConnection &GetConn() {
-		return con;
-	}
 
 public:
 	virtual void BeginCopy(ClientContext &context, const string &sql) = 0;
@@ -45,7 +44,7 @@ protected:
 	void DestroyPreparedStatement();
 
 protected:
-	PostgresConnection &con;
+	optional_ptr<PostgresConnection> con;
 	const vector<column_t> &column_ids;
 	const PostgresBindData &bind_data;
 	//! Statement prepared on con, executed instead of the query if the query matches it

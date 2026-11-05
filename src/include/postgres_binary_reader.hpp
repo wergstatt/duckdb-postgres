@@ -21,6 +21,8 @@ struct PostgresBinaryReader : public PostgresResultReader {
 	explicit PostgresBinaryReader(PostgresConnection &con, const vector<column_t> &column_ids,
 	                              const PostgresBindData &bind_data,
 	                              optional_ptr<PostgresPreparedStatement> prepared_statement = nullptr);
+	PostgresBinaryReader(unique_ptr<PostgresResult> bind_result, const vector<column_t> &column_ids,
+	                     const PostgresBindData &bind_data);
 	~PostgresBinaryReader() override;
 
 public:
@@ -41,6 +43,8 @@ private:
 	data_ptr_t buffer = nullptr;
 	// plain mode
 	unique_ptr<PostgresResult> result;
+	//! The result was run by bind instead of a scan query, so it holds all columns rather than only the projected ones
+	bool result_of_bind = false;
 	idx_t row_offset = 0;
 };
 

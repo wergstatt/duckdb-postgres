@@ -19,6 +19,8 @@ struct PostgresTextReader : public PostgresResultReader {
 	explicit PostgresTextReader(ClientContext &context, PostgresConnection &con, const vector<column_t> &column_ids,
 	                            const PostgresBindData &bind_data,
 	                            optional_ptr<PostgresPreparedStatement> prepared_statement = nullptr);
+	PostgresTextReader(ClientContext &context, unique_ptr<PostgresResult> bind_result,
+	                   const vector<column_t> &column_ids, const PostgresBindData &bind_data);
 	~PostgresTextReader() override;
 
 public:
@@ -37,6 +39,7 @@ private:
 	ClientContext &context;
 	DataChunk scan_chunk;
 	unique_ptr<PostgresResult> result;
+	bool result_of_bind = false;
 	idx_t row_offset = 0;
 };
 

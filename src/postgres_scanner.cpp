@@ -71,6 +71,17 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	uint64_t GetConnectionId(ClientContext &context);
 	void SetConnectionSource(dbconnector::attached::AttachedCatalog attached_catalog, bool use_transaction,
 	                         PostgresPoolConnection pinned_connection);
+	void SetBindResult(unique_ptr<PostgresResult> result) {
+		bind_result = std::move(result);
+		has_bind_result = true;
+	}
+	bool HasBindResult() const {
+		return has_bind_result;
+	}
+	unique_ptr<PostgresResult> TakeBindResult() {
+		lock_guard<mutex> parallel_lock(lock);
+		return std::move(bind_result);
+	}
 
 	bool TryOpenNewConnection(ClientContext &context, PostgresLocalState &lstate, const PostgresBindData &bind_data);
 	idx_t MaxThreads() const override {
@@ -81,6 +92,8 @@ private:
 	dbconnector::attached::AttachedCatalog attached_catalog;
 	bool use_transaction = true;
 	PostgresPoolConnection pinned_connection;
+	unique_ptr<PostgresResult> bind_result;
+	bool has_bind_result = false;
 };
 
 static void PostgresGetSnapshot(ClientContext &context, const PostgresBindData &bind_data,
@@ -178,6 +191,25 @@ PostgresBindData::PostgresBindData(ClientContext &context, const Identifier &cat
       use_text_protocol(PostgresUtils::ExtractUseTextProtocol(context)) {
 }
 
+unique_ptr<PostgresResult> PostgresBindData::TakeBindResult(ClientContext &context) const {
+	if (!execute_in_bind) {
+		return nullptr;
+	}
+	auto active_query =
+	    context.transaction.HasActiveTransaction() ? context.transaction.GetActiveQuery() : MAXIMUM_QUERY_ID;
+	lock_guard<mutex> guard(bind_result_lock);
+	if (bind_result && bind_query != active_query) {
+		// bound by PREPARE rather than the running query: discard stale rows and re-execute
+		bind_result.reset();
+	}
+	return std::move(bind_result);
+}
+
+void PostgresBindData::DiscardBindResult() const {
+	lock_guard<mutex> guard(bind_result_lock);
+	bind_result.reset();
+}
+
 void PostgresBindData::SetTablePages(idx_t approx_num_pages) {
 	this->pages_approx = approx_num_pages;
 	if (!read_only || use_text_protocol) {
@@ -219,7 +251,7 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
+bool ContainsCastToVarchar(const PostgresType &type) {
 	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
 		return true;
 	}
@@ -391,6 +423,13 @@ static void HandleCatalogCache(ClientContext &context, const PostgresBindData &b
 static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
+	auto bind_result = bind_data.TakeBindResult(context);
+	if (bind_result) {
+		// the query already ran in bind: read its PGresult directly without acquiring a connection or copying rows
+		auto result = make_uniq<PostgresGlobalState>(1);
+		result->SetBindResult(std::move(bind_result));
+		return std::move(result);
+	}
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
 	dbconnector::attached::AttachedCatalog attached_catalog;
@@ -548,6 +587,23 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
 		return std::move(local_state);
 	}
 	local_state->column_ids = input.column_ids;
+	if (gstate.HasBindResult()) {
+		local_state->use_text_protocol = bind_data.use_text_protocol;
+		auto bind_result = gstate.TakeBindResult();
+		if (!bind_result) {
+			local_state->no_connection = true;
+			return std::move(local_state);
+		}
+		if (local_state->use_text_protocol) {
+			local_state->reader =
+			    make_uniq<PostgresTextReader>(context, std::move(bind_result), local_state->column_ids, bind_data);
+		} else {
+			local_state->reader =
+			    make_uniq<PostgresBinaryReader>(std::move(bind_result), local_state->column_ids, bind_data);
+		}
+		local_state->exec = true;
+		return std::move(local_state);
+	}
 
 	local_state->filters = input.filters.get();
 	if (!gstate.TryOpenNewConnection(context, *local_state, bind_data)) {

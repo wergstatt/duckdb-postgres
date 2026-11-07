@@ -303,3 +303,43 @@ RESET GLOBAL pg_pool_alive_bypass_window_millis
 
 statement ok
 DETACH s
+
+# NULL disables the health check
+
+statement ok
+SET GLOBAL pg_pool_health_check_query = NULL
+
+statement ok
+SET GLOBAL pg_pool_alive_bypass_window_millis = 0
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES);
+
+query II
+SELECT catalog_name, health_check_query
+FROM postgres_configure_pool(catalog_name='s')
+----
+s	(empty)
+
+statement ok
+SET VARIABLE cache_misses_before = (SELECT cache_misses FROM postgres_configure_pool(catalog_name='s'))
+
+query I
+FROM postgres_query('s', 'SELECT 42')
+----
+42
+
+query III
+SELECT catalog_name, available_connections, cache_misses - getvariable('cache_misses_before')
+FROM postgres_configure_pool(catalog_name='s')
+----
+s	1	0
+
+statement ok
+RESET GLOBAL pg_pool_health_check_query
+
+statement ok
+RESET GLOBAL pg_pool_alive_bypass_window_millis
+
+statement ok
+DETACH s

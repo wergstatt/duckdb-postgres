@@ -344,7 +344,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    LogicalType::BOOLEAN, Value::BOOLEAN(default_pool_config.start_reaper_thread), nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption("pg_pool_health_check_query",
 	                          "The query that is used to check that the connection is healthy. Setting this option to "
-	                          "an empty string disables the health check. " +
+	                          "NULL or an empty string disables the health check. " +
 	                              CreatePoolNote("health_check_query=SELECT 42"),
 	                          LogicalType::VARCHAR, default_pool_config.health_check_query, nullptr, SetScope::GLOBAL);
 	config.AddExtensionOption(

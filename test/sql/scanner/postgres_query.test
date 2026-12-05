@@ -411,5 +411,18 @@ SELECT n, c, trim(b), a FROM postgres_query('s1', 'SELECT * FROM query_reorder_t
 statement ok
 CALL postgres_execute('s1', 'DROP TABLE query_reorder_tbl')
 
+# pg_catalog name and name[] columns
+query II
+FROM postgres_query('s1', 'SELECT relname, ARRAY[relname] AS relnames FROM pg_catalog.pg_class WHERE relname = ''cars''')
+----
+cars	[cars]
+
+query II
+SELECT TYPEOF(relname), TYPEOF(relnames)
+FROM postgres_query('s1', 'SELECT relname, ARRAY[relname] AS relnames FROM pg_catalog.pg_class WHERE relname = ''cars''',
+  query_mode='PLAIN_QUERY_BINARY')
+----
+VARCHAR	VARCHAR[]
+
 statement ok
 DETACH s1

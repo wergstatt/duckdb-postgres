@@ -722,6 +722,7 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 	case CHAROID:
 	case BPCHAROID:
 		return "char";
+	case NAMEOID:
 	case TEXTOID:
 	case VARCHAROID:
 		return "varchar";
@@ -764,6 +765,7 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 		return "_float4";
 	case FLOAT8ARRAYOID:
 		return "_float8";
+	case NAMEARRAYOID:
 	case TEXTARRAYOID:
 	case VARCHARARRAYOID:
 		return "_varchar";

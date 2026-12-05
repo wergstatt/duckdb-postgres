@@ -322,3 +322,18 @@ FROM postgres_query('s', 'SELECT coalesce(max(generic_plans + custom_plans), 0) 
 
 statement ok
 SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+# pg_catalog name and name[] columns do not force a CAST_TO_VARCHAR subquery wrapper, preserving statement reuse
+statement ok
+BEGIN
+
+query III
+FROM postgres_query('s', 'SELECT relname, ARRAY[relname] AS relnames,
+  (SELECT coalesce(max(generic_plans + custom_plans), 0) FROM pg_prepared_statements
+  WHERE statement LIKE ''%m_name_oid_reuse%'') AS executions
+  FROM pg_catalog.pg_class WHERE relname = ''cars''', query_mode='PLAIN_QUERY_BINARY')
+----
+cars	[cars]	1
+
+statement ok
+COMMIT

@@ -1,0 +1,267 @@
+# name: test/sql/scanner/postgres_query_execute_in_bind.test
+# description: postgres_query runs the query at bind when asked, instead of describing it first
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# runs once as-is with no prepared statement
+query II
+FROM postgres_query('s', 'SELECT 1 AS i, count(*) AS prepared FROM pg_prepared_statements
+  WHERE statement LIKE ''%execute in bind option%''', execute_in_bind := true)
+----
+1	0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%execute in bind option%'
+----
+1
+
+# types, NULLs, and parity with standard postgres_query
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS execute_in_bind_types')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE execute_in_bind_types (i INTEGER, n NUMERIC(10,2), t TEXT, tstz TIMESTAMPTZ,
+  b BOOLEAN, ba BYTEA, arr INTEGER[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO execute_in_bind_types VALUES
+  (1, 12345.67, ''foo'', ''2020-01-02 03:04:05.678+00'', true, ''\xdeadbeef'', ''{1,2,NULL}''),
+  (NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (-2, -0.01, '''', ''1999-12-31 23:59:59+00'', false, '''', ''{}'')')
+
+query IIIIIII
+FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types ORDER BY i NULLS LAST', execute_in_bind := true)
+----
+-2	-0.01	(empty)	1999-12-31 23:59:59+00	false	(empty)	[]
+1	12345.67	foo	2020-01-02 03:04:05.678+00	true	\xDE\xAD\xBE\xEF	[1, 2, NULL]
+NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query I
+SELECT count(*) FROM (
+  (FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types', execute_in_bind := true))
+  EXCEPT
+  (FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types'))
+)
+----
+0
+
+# multi-vector, empty, projection, count(*), LIMIT, EXPLAIN, and multiple scans
+query II
+SELECT count(*), sum(i) FROM postgres_query('s', 'SELECT i::INTEGER FROM generate_series(1, 5000) i', execute_in_bind := true)
+----
+5000	12502500
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1::INTEGER AS i WHERE false', execute_in_bind := true)
+----
+0
+
+query I
+SELECT t FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types WHERE i = 1', execute_in_bind := true)
+----
+foo
+
+query I
+SELECT i FROM postgres_query('s', 'SELECT i FROM execute_in_bind_types WHERE i IS NOT NULL ORDER BY i',
+  execute_in_bind := true) LIMIT 1
+----
+-2
+
+statement ok
+EXPLAIN SELECT * FROM postgres_query('s', 'SELECT 1 AS i', execute_in_bind := true)
+
+query II
+SELECT a.x, b.y FROM
+  postgres_query('s', 'SELECT 10 AS x', execute_in_bind := true) a,
+  postgres_query('s', 'SELECT 20 AS y', execute_in_bind := true) b
+----
+10	20
+
+# PREPARE/EXECUTE re-executes instead of returning stale rows from PREPARE time
+statement ok
+PREPARE p1 AS SELECT count(*) FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types', execute_in_bind := true)
+
+query I
+EXECUTE p1
+----
+3
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO execute_in_bind_types (i) VALUES (3)')
+
+query I
+EXECUTE p1
+----
+4
+
+statement ok
+DEALLOCATE p1
+
+# sees writes of the active transaction
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO execute_in_bind_types (i) VALUES (4)')
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM execute_in_bind_types', execute_in_bind := true)
+----
+5
+
+statement ok
+COMMIT
+
+# clear_catalog_cache takes effect even when LIMIT 0 optimizes away the scan
+statement ok
+SELECT * FROM s.execute_in_bind_types LIMIT 1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE execute_in_bind_types ADD COLUMN added_col INTEGER DEFAULT 7')
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 AS ok', clear_catalog_cache := true, execute_in_bind := true) LIMIT 0
+----
+
+query I
+SELECT max(added_col) FROM s.execute_in_bind_types
+----
+7
+
+# PREPARE/EXECUTE detects column type changes on re-execution
+statement ok
+PREPARE p_type AS SELECT i FROM postgres_query('s', 'SELECT i FROM execute_in_bind_types WHERE i IS NOT NULL ORDER BY i',
+  execute_in_bind := true)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE execute_in_bind_types ALTER COLUMN i TYPE DOUBLE PRECISION')
+
+statement error
+EXECUTE p_type
+----
+The type of the column "i" of the Postgres query was changed since the query was prepared, it is not INTEGER any more
+
+statement ok
+DEALLOCATE p_type
+
+# rejected combinations and unsupported types
+statement error
+CALL postgres_execute('s', 'SELECT 1', execute_in_bind := true)
+----
+execute_in_bind
+
+statement error
+FROM postgres_query('s', 'SELECT 1', prepare := false, execute_in_bind := true)
+----
+execute_in_bind cannot be combined with prepare=FALSE
+
+statement error
+FROM postgres_query('s', 'SELECT $1::INTEGER', params := row(41), execute_in_bind := true)
+----
+query parameters cannot be used with 'execute_in_bind=TRUE'
+
+statement error
+FROM postgres_query('s', 'SELECT 1', preliminary_queries := ['SELECT 1'], execute_in_bind := true)
+----
+execute_in_bind cannot be combined with preliminary_queries
+
+statement error
+FROM postgres_query('s', 'SELECT 1', query_mode := 'COPY_BINARY', execute_in_bind := true)
+----
+execute_in_bind cannot be combined with query_mode='COPY_BINARY'
+
+statement error
+FROM postgres_query('s', 'SELECT 1', query_mode := 'PLAIN_QUERY_TEXT', execute_in_bind := true)
+----
+execute_in_bind cannot be combined with text protocol
+
+statement error
+FROM postgres_query('s', 'SELECT ''127.0.0.1''::INET AS x', execute_in_bind := true)
+----
+Column "x" has a type that cannot be read in the binary format, cast it to TEXT in the query
+
+statement error
+FROM postgres_query('s', 'SELECT ARRAY[''127.0.0.1''::INET] AS x', execute_in_bind := true)
+----
+Column "x" has a type that cannot be read in the binary format, cast it to TEXT in the query
+
+statement error
+FROM postgres_query('s', 'DO $$ BEGIN NULL; END $$', execute_in_bind := true)
+----
+execute_in_bind requires a query that returns columns
+
+# server errors are binder errors with SQLSTATE preserved
+statement error
+FROM postgres_query('s', 'SELECT * FROM execute_in_bind_no_such_table', execute_in_bind := true)
+----
+Binder Error: Failed to execute query: ERROR:  relation "execute_in_bind_no_such_table" does not exist
+
+statement ok
+SET errors_as_json = true
+
+statement error
+FROM postgres_query('s', 'SELECT 1 / 0', execute_in_bind := true)
+----
+<REGEX>:.*"sqlstate":\s*"22012".*
+
+statement ok
+RESET errors_as_json
+
+# interruption cancels the bind query and leaves the connection usable
+statement ok
+SET max_execution_time = 300
+
+statement error
+FROM postgres_query('s', 'SELECT pg_sleep(60)', execute_in_bind := true)
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+FROM postgres_query('s', 'SELECT 42 AS ok', execute_in_bind := true)
+----
+42
+
+# materialized bind result uses the buffer manager and honors memory_limit
+statement ok
+SET memory_limit = '5MB'
+
+statement ok
+SET temp_directory = ''
+
+statement error
+SELECT count(*), sum(length(s)) FROM postgres_query('s',
+  'SELECT repeat(''x'', 200) || i AS s FROM generate_series(1, 50000) i', execute_in_bind := true)
+----
+Out of Memory Error
+
+statement ok
+SET temp_directory = '{TEST_DIR}/execute_in_bind_spill'
+
+query II
+SELECT count(*), sum(length(s)) FROM postgres_query('s',
+  'SELECT repeat(''x'', 200) || i AS s FROM generate_series(1, 50000) i', execute_in_bind := true)
+----
+50000	10238894
+
+statement ok
+RESET memory_limit
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE execute_in_bind_types')

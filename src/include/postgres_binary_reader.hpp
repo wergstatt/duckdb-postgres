@@ -14,6 +14,7 @@
 #include "postgres_connection.hpp"
 
 namespace duckdb {
+class ColumnDataCollection;
 
 enum class PostgresBinaryReaderMode { UNINITIALIZED, COPY, PLAIN_QUERY };
 
@@ -26,6 +27,11 @@ struct PostgresBinaryReader : public PostgresResultReader {
 public:
 	void BeginCopy(ClientContext &context, const string &sql) override;
 	PostgresReadResult Read(DataChunk &result) override;
+
+	//! Materializes a full-column binary PGresult (e.g., from execute_in_bind) applying column_ids projection
+	static unique_ptr<ColumnDataCollection> MaterializeResult(ClientContext &context, PostgresResult &result,
+	                                                          const vector<column_t> &column_ids,
+	                                                          const PostgresBindData &bind_data);
 
 private:
 	bool FetchNextBuffer();

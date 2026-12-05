@@ -183,6 +183,25 @@ PostgresBindData::PostgresBindData(ClientContext &context, const Identifier &cat
       use_text_protocol(PostgresUtils::ExtractUseTextProtocol(context)) {
 }
 
+unique_ptr<PostgresResult> PostgresBindData::TakeBindResult(ClientContext &context) const {
+	if (!execute_in_bind) {
+		return nullptr;
+	}
+	auto active_query =
+	    context.transaction.HasActiveTransaction() ? context.transaction.GetActiveQuery() : MAXIMUM_QUERY_ID;
+	lock_guard<mutex> guard(bind_result_lock);
+	if (bind_result && bind_query != active_query) {
+		// bound by PREPARE rather than the running query: discard stale rows and re-execute
+		bind_result.reset();
+	}
+	return std::move(bind_result);
+}
+
+void PostgresBindData::DiscardBindResult() const {
+	lock_guard<mutex> guard(bind_result_lock);
+	bind_result.reset();
+}
+
 void PostgresBindData::SetTablePages(idx_t approx_num_pages) {
 	this->pages_approx = approx_num_pages;
 	if (!read_only || use_text_protocol) {
@@ -224,7 +243,7 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
+bool ContainsCastToVarchar(const PostgresType &type) {
 	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
 		return true;
 	}
@@ -392,6 +411,15 @@ static void HandleCatalogCache(ClientContext &context, const PostgresBindData &b
 static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
+	auto bind_result = bind_data.TakeBindResult(context);
+	if (bind_result) {
+		// the query already ran in bind: materialize its PGresult without acquiring a connection
+		auto result = make_uniq<PostgresGlobalState>(1);
+		result->collection =
+		    PostgresBinaryReader::MaterializeResult(context, *bind_result, input.column_ids, bind_data);
+		result->collection->InitializeScan(result->scan_state);
+		return std::move(result);
+	}
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
 	dbconnector::attached::AttachedCatalog attached_catalog;

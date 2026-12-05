@@ -183,6 +183,77 @@ static bool ReadsWithBinaryCopy(ClientContext &context, PostgresCatalog &catalog
 	                             PostgresReadProtocol::COPY_BINARY;
 }
 
+struct QueryBindDescription {
+	unique_ptr<PostgresPreparedStatement> prepared;
+	//! Either the Describe result or the result of running the query in bind
+	unique_ptr<PostgresResult> result;
+};
+
+static bool RequiresTextResult(const PostgresType &postgres_type) {
+	if (ContainsCastToVarchar(postgres_type)) {
+		return true;
+	}
+	return postgres_type.info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY;
+}
+
+static void ExecuteQueryInBind(ClientContext &context, PostgresConnection &con, const string &sql,
+                               QueryBindDescription &desc) {
+	string error_message;
+	unordered_map<string, string> error_info;
+	// the result describes the query, so that it is not prepared and described in a round trip of its own
+	desc.result = con.TryQuery(context, sql, &error_message, PostgresParameters(), 1, &error_info);
+	if (!desc.result) {
+		throw BinderException(error_info, error_message);
+	}
+	if (PQnfields(desc.result->res) <= 0) {
+		throw BinderException("execute_in_bind requires a query that returns columns");
+	}
+}
+
+static void DescribeQuery(ClientContext &context, PostgresCatalog &catalog, PostgresConnection &con,
+                          uint64_t pool_connection_id, const string &sql, PostgresQueryMode query_mode,
+                          const vector<Value> &param_values, optional_ptr<PostgresColumnCheck> column_check,
+                          QueryBindDescription &desc) {
+	// COPY does not execute the statement, so it is only needed for the description: use the unnamed statement, which
+	// needs no Close
+	string stmt_name = ReadsWithBinaryCopy(context, catalog, query_mode, param_values)
+	                       ? string()
+	                       : PostgresPreparedStatement::GenerateName();
+	// the checked columns are described first: when their types have changed the query itself can be invalid
+	vector<PostgresDescribeCommand> commands;
+	if (column_check) {
+		commands = column_check->GetCommands();
+	}
+	commands.emplace_back(stmt_name, sql);
+	con.PrepareAndDescribe(context, commands);
+	auto &command = commands.back();
+	auto take_prepared = [&]() {
+		PGresult *prepare_result = nullptr;
+		if (command.prepare_result) {
+			std::swap(prepare_result, command.prepare_result->res);
+		}
+		desc.prepared =
+		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepare_result);
+	};
+	if (command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK) {
+		take_prepared();
+	}
+	if (column_check) {
+		column_check->Verify(con, commands);
+	}
+	if (!desc.prepared) {
+		// reports the error
+		take_prepared();
+	}
+	desc.result = std::move(command.describe_result);
+	PGresult *describe_prepared = desc.result ? desc.result->res : nullptr;
+	if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
+		auto extended_err = PostgresUtils::GetErrorMessage(describe_prepared, con.GetConn());
+		throw BinderException(PostgresUtils::GetErrorInfo(describe_prepared),
+		                      "Failed to describe prepared statement: " + extended_err);
+	}
+}
+
 static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctionBindInput &input,
                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
@@ -236,7 +307,11 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		column_check = Transaction::Get(context, catalog).Cast<PostgresTransaction>().TakeColumnCheck(sql);
 	}
 
+	auto execute_in_bind = ExtractFlag(input, "execute_in_bind", false);
 	if (!ExtractFlag(input, "prepare", true)) {
+		if (execute_in_bind) {
+			throw BinderException("execute_in_bind cannot be combined with prepare=FALSE");
+		}
 		if (param_values.size() > 0) {
 			throw BinderException("query parameters cannot be used with 'prepare=FALSE'");
 		}
@@ -248,72 +323,62 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	}
 
 	auto query_mode = ResolveQueryMode(context, input, param_values);
-	// prepare execution of the query to figure out the result types and names. The Parse can wait for a lock on a
-	// relation of the query, the waits stop when the query is interrupted
-	unique_ptr<PostgresPreparedStatement> prepared;
+	if (execute_in_bind) {
+		if (!param_values.empty()) {
+			throw BinderException("query parameters cannot be used with 'execute_in_bind=TRUE'");
+		}
+		if (!preliminary_queries.empty()) {
+			throw BinderException("execute_in_bind cannot be combined with preliminary_queries");
+		}
+		if (query_mode == PostgresQueryMode::COPY_BINARY) {
+			throw BinderException("execute_in_bind cannot be combined with query_mode='COPY_BINARY'");
+		}
+		auto read_protocol = catalog.GetReadProtocol(query_mode, PostgresUtils::ExtractUseTextProtocol(context));
+		if (read_protocol == PostgresReadProtocol::PLAIN_QUERY_TEXT) {
+			throw BinderException("execute_in_bind cannot be combined with text protocol");
+		}
+	}
+
+	QueryBindDescription query_desc;
 	// the statement is closed when the bind fails or is interrupted before the bind data takes it
-	auto deferred_close = dbconnector::Defer([&prepared, &con] {
-		if (!prepared) {
+	auto deferred_close = dbconnector::Defer([&query_desc, &con] {
+		if (!query_desc.prepared) {
 			return;
 		}
 		try {
-			prepared->Destroy(con);
+			query_desc.prepared->Destroy(con);
 		} catch (...) {
 			// suppress
 		}
 	});
-	// COPY does not execute the statement, so it is only needed for the description: use the unnamed statement, which
-	// needs no Close
-	string stmt_name = ReadsWithBinaryCopy(context, catalog, query_mode, param_values)
-	                       ? string()
-	                       : PostgresPreparedStatement::GenerateName();
-	// the checked columns are described first: when their types have changed the query itself can be invalid
-	vector<PostgresDescribeCommand> commands;
-	if (column_check) {
-		commands = column_check->GetCommands();
-	}
-	commands.emplace_back(stmt_name, sql);
-	con.PrepareAndDescribe(context, commands);
-	auto &command = commands.back();
-	auto take_prepared = [&]() {
-		PGresult *prepare_result = nullptr;
-		if (command.prepare_result) {
-			std::swap(prepare_result, command.prepare_result->res);
+	if (execute_in_bind) {
+		if (column_check) {
+			column_check->Run(context, con);
 		}
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepare_result);
-	};
-	if (command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK) {
-		take_prepared();
+		ExecuteQueryInBind(context, con, sql, query_desc);
+	} else {
+		DescribeQuery(context, catalog, con, pool_connection_id, sql, query_mode, param_values, column_check.get(),
+		              query_desc);
 	}
-	if (column_check) {
-		column_check->Verify(con, commands);
-	}
-	if (!prepared) {
-		// reports the error
-		take_prepared();
-	}
-	PGresult *describe_prepared = command.describe_result ? command.describe_result->res : nullptr;
-	if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
-		auto extended_err = PostgresUtils::GetErrorMessage(describe_prepared, con.GetConn());
-		throw BinderException(PostgresUtils::GetErrorInfo(describe_prepared),
-		                      "Failed to describe prepared statement: " + extended_err);
-	}
-	int nparams = PQnparams(describe_prepared);
-	if (nparams != param_values.size()) {
-		throw BinderException("Incorrect number of parameters specified, expected: %d, actual: %zu", nparams,
-		                      param_values.size());
-	}
+	auto describe_prepared = query_desc.result->res;
 	vector<Oid> param_types;
-	for (idx_t p = 0; p < nparams; p++) {
-		Oid ptype = PQparamtype(describe_prepared, p);
-		param_types.emplace_back(ptype);
+	if (!execute_in_bind) {
+		int nparams = PQnparams(describe_prepared);
+		if (nparams != param_values.size()) {
+			throw BinderException("Incorrect number of parameters specified, expected: %d, actual: %zu", nparams,
+			                      param_values.size());
+		}
+		for (idx_t p = 0; p < nparams; p++) {
+			Oid ptype = PQparamtype(describe_prepared, p);
+			param_types.emplace_back(ptype);
+		}
 	}
 	int nfields = PQnfields(describe_prepared);
 	if (nfields <= 0) {
 		return BindDML(context, input, return_types, names, catalog, con, std::move(preliminary_queries),
 		               std::move(sql), use_transaction, pinned_connection_id,
-		               PostgresParameters(std::move(param_types), std::move(param_values)), std::move(prepared));
+		               PostgresParameters(std::move(param_types), std::move(param_values)),
+		               std::move(query_desc.prepared));
 	}
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->pinned_connection_id = pinned_connection_id;
@@ -355,11 +420,33 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	result->read_only = false;
 	result->preliminary_queries = std::move(preliminary_queries);
 	result->sql = std::move(sql);
-	result->query_mode = query_mode;
-	result->params = PostgresParameters(std::move(param_types), std::move(param_values));
 	result->use_transaction = use_transaction;
-	result->prepared_statement = std::move(prepared);
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
+	if (execute_in_bind) {
+		for (idx_t c = 0; c < result->postgres_types.size(); c++) {
+			if (RequiresTextResult(result->postgres_types[c])) {
+				// the scan query would cast or read this column as text, whereas bind got binary bytes
+				throw BinderException("Column \"%s\" has a type that cannot be read in the binary format, cast it "
+				                      "to TEXT in the query",
+				                      result->names[c]);
+			}
+		}
+		if (result->clear_catalog_cache && pinned_connection_id == 0) {
+			catalog.ClearCache();
+		}
+		result->query_mode = PostgresQueryMode::PLAIN_QUERY_BINARY;
+		result->execute_in_bind = true;
+		auto active_query =
+		    context.transaction.HasActiveTransaction() ? context.transaction.GetActiveQuery() : MAXIMUM_QUERY_ID;
+		if (active_query != MAXIMUM_QUERY_ID) {
+			result->bind_result = std::move(query_desc.result);
+			result->bind_query = active_query;
+		}
+	} else {
+		result->query_mode = query_mode;
+		result->params = PostgresParameters(std::move(param_types), std::move(param_values));
+		result->prepared_statement = std::move(query_desc.prepared);
+	}
 	PostgresScanFunction::PrepareBind(catalog.GetPostgresVersion(), context, *result, 0, catalog);
 	RegisterDatabaseAccess(context, input, catalog);
 	return std::move(result);
@@ -392,6 +479,10 @@ static FunctionSignature PostgresQuerySignature(bool suppress_dml_output) {
 		    options.Add("clear_catalog_cache", LogicalType::BOOLEAN);
 		    options.Add("return_changed_rows", LogicalType::BOOLEAN);
 		    options.Add("modifies_database", LogicalType::BOOLEAN);
+		    if (suppress_dml_output) {
+			    // runs at bind, so EXPLAIN runs it too; 1 round trip instead of prepare/describe + read
+			    options.Add("execute_in_bind", LogicalType::BOOLEAN);
+		    }
 	    });
 	return signature;
 }

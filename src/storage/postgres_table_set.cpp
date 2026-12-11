@@ -549,7 +549,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	}
 	sql += PostgresUtils::WriteIdentifier(info.new_column.Name().GetIdentifierName());
 	sql += " ";
-	sql += info.new_column.Type().ToString();
+	sql += PostgresUtils::TypeToString(PostgresUtils::ToPostgresType(info.new_column.Type()));
 
 	if (info.new_column.HasDefaultValue()) {
 		const ParsedExpression &default_expr = info.new_column.DefaultValue();

@@ -78,6 +78,13 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 		}
 
 		auto &bind_data = get.bind_data->Cast<PostgresBindData>();
+		if (bind_data.table_name.empty() || !bind_data.limit_clause.empty()) {
+			// Only push LIMIT/OFFSET into direct table scans, not arbitrary postgres_query SQL
+			// (which may already contain LIMIT/OFFSET, RETURNING, or trailing comments) or a scan
+			// that already has a pushed-down LIMIT/OFFSET.
+			OptimizePostgresScanLimitPushdown(op->children[0]);
+			return;
+		}
 
 		string generated_limit_clause = "";
 		if (limit.limit_val.Type() != LimitNodeType::UNSET) {

@@ -139,6 +139,29 @@ SELECT * FROM s.ordered_tbl LIMIT 5
 3
 4
 
+# Test 11: LIMIT/OFFSET must not be appended onto arbitrary postgres_query SQL
+query I
+SELECT * FROM postgres_query('s', 'SELECT x FROM generate_series(1, 10) AS x ORDER BY x LIMIT 2') OFFSET 1
+----
+2
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT x FROM generate_series(1, 10) AS x ORDER BY x LIMIT 5') LIMIT 2
+----
+1
+2
+
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+SELECT count(*) FROM (SELECT * FROM postgres_query('s', 'SELECT x FROM generate_series(1, 10) AS x -- trailing comment') LIMIT 2)
+----
+2
+
+statement ok
+RESET pg_use_text_protocol
+
 # Cleanup
 statement ok
 DROP TABLE IF EXISTS s.ordered_tbl

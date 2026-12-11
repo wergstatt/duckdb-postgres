@@ -118,3 +118,25 @@ endloop
 
 statement ok
 RESET pg_use_text_protocol 
+
+# CREATE TYPE in a non-public schema must qualify the schema in Postgres
+statement ok
+DROP TYPE IF EXISTS s.public.custom_mood
+
+statement ok
+DROP SCHEMA IF EXISTS s.enum_custom_schema CASCADE
+
+statement ok
+CREATE SCHEMA s.enum_custom_schema
+
+statement ok
+CREATE TYPE s.enum_custom_schema.custom_mood AS ENUM ('calm', 'bold')
+
+query II
+SELECT r.nspname, r.typname
+FROM postgres_query('s', 'SELECT n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = ''custom_mood''') AS r(nspname, typname)
+----
+enum_custom_schema	custom_mood
+
+statement ok
+DROP SCHEMA s.enum_custom_schema CASCADE

@@ -164,8 +164,9 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 	composite_type_result.reset();
 }
 
-string GetCreateTypeSQL(CreateTypeInfo &info) {
+string GetCreateTypeSQL(const string &schema_name, CreateTypeInfo &info) {
 	string sql = "CREATE TYPE ";
+	sql += PostgresUtils::WriteIdentifier(schema_name) + ".";
 	sql += PostgresUtils::WriteIdentifier(info.GetTypeName().GetIdentifierName());
 	sql += " AS ";
 	switch (info.type.id()) {
@@ -205,7 +206,7 @@ string GetCreateTypeSQL(CreateTypeInfo &info) {
 optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(PostgresTransaction &transaction, CreateTypeInfo &info) {
 	auto &conn = transaction.GetConnection();
 
-	auto create_sql = GetCreateTypeSQL(info);
+	auto create_sql = GetCreateTypeSQL(schema.name.GetIdentifierName(), info);
 	conn.Execute(transaction.GetContext(), create_sql);
 	info.type = info.type.WithAlias(info.GetTypeName().GetIdentifierName());
 	auto pg_type = PostgresUtils::CreateEmptyPostgresType(info.type);

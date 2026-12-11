@@ -111,3 +111,47 @@ DOUBLE	DOUBLE
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_types')
+
+# Composites and arrays of enums/composites fall back to local scans so postgres_query text casts cannot fail or corrupt quotes
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_custom_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_mood')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_mood AS ENUM (''sad'', ''happy'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_pair AS (a INT, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_custom_types (id INT, ms rp_mood[], p rp_pair, ps rp_pair[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_custom_types VALUES (1, ARRAY[''sad'', ''happy'']::rp_mood[], ROW(4, ''a"b''), ARRAY[ROW(1, ''x'')]::rp_pair[])')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT id, ms, p, ps FROM s.rp_custom_types ORDER BY id
+----
+1	[sad, happy]	{'a': 4, 'b': 'a"b'}	[{'a': 1, 'b': x}]
+
+query II
+EXPLAIN SELECT id, ms, p, ps FROM s.rp_custom_types ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_custom_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_mood')

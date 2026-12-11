@@ -265,6 +265,23 @@ static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 	return make_uniq<SubqueryRef>(std::move(select));
 }
 
+static bool PostgresSupportsRemoteResultType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+		return false;
+	case LogicalTypeId::LIST: {
+		auto &child = ListType::GetChildType(type);
+		return child.id() != LogicalTypeId::ENUM && PostgresSupportsRemoteResultType(child);
+	}
+	case LogicalTypeId::ARRAY: {
+		auto &child = ArrayType::GetChildType(type);
+		return child.id() != LogicalTypeId::ENUM && PostgresSupportsRemoteResultType(child);
+	}
+	default:
+		return true;
+	}
+}
+
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
 	// bind the query locally to figure out the result types and names DuckDB would produce
 	auto local_node = node->Copy();
@@ -290,6 +307,15 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 			Printer::Print("Remote pushdown: executing locally, the query cannot be bound: " + string(ex.what()));
 		}
 		return PostgresExecuteLocally(std::move(local_node));
+	}
+
+	for (auto &type : bound.types) {
+		if (!PostgresSupportsRemoteResultType(type)) {
+			if (PostgresConnection::DebugPrintQueries()) {
+				Printer::Print("Remote pushdown: executing locally, unsupported result type: " + type.ToString());
+			}
+			return PostgresExecuteLocally(std::move(local_node));
+		}
 	}
 
 	PostgresWriterResult query;

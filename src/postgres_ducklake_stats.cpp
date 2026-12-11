@@ -129,7 +129,7 @@ bool CanCastPostgresTemporalValue(const Value &value, const LogicalType &type) {
 	if (IsInfinityLiteral(string_value)) {
 		return true;
 	}
-	if (!HasFourDigitDatePrefix(string_value)) {
+	if (!HasFourDigitDatePrefix(string_value) || StringUtil::Contains(string_value, "(BC)")) {
 		return false;
 	}
 	return type.id() != LogicalTypeId::DATE || string_value.size() == 10;

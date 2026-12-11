@@ -59,10 +59,15 @@ SELECT postgres_ducklake_value_sql_v1(DATE '2024-02-29', NULL::DATE), postgres_d
 '2024-02-29'::DATE	'infinity'::DATE	'-infinity'::DATE
 
 # Postgres reads neither the BC suffix nor years with more than four digits like DuckDB
-query II
-SELECT postgres_ducklake_value_sql_v1(DATE '0044-03-15 (BC)', NULL::DATE), postgres_ducklake_value_sql_v1(DATE '12345-01-01', NULL::DATE)
+query IIIIII
+SELECT postgres_ducklake_value_sql_v1(DATE '0044-03-15 (BC)', NULL::DATE),
+       postgres_ducklake_value_sql_v1(DATE '12345-01-01', NULL::DATE),
+       postgres_ducklake_value_sql_v1(TIMESTAMP '5000-01-01 (BC) 00:00:00', NULL::TIMESTAMP),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_S '5000-01-01 (BC) 00:00:00', NULL::TIMESTAMP_S),
+       postgres_ducklake_value_sql_v1(TIMESTAMP_MS '5000-01-01 (BC) 00:00:00', NULL::TIMESTAMP_MS),
+       postgres_ducklake_value_sql_v1(TIMESTAMPTZ '5000-01-01 (BC) 00:00:00+00', NULL::TIMESTAMPTZ)
 ----
-NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL
 
 query III
 SELECT postgres_ducklake_value_sql_v1(TIMESTAMP '2024-01-02 03:04:05.123456', NULL::TIMESTAMP),

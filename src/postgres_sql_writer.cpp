@@ -1669,6 +1669,10 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		}
 		if (i == column_index && binding_table) {
 			result += WriteColumnName(*binding_table, binding_table->GetColumn(names[i]));
+		} else if (i == 0 && column_index == 1 && on_conflict_target &&
+		           StringUtil::CIEquals(names[i].GetIdentifierName(), "excluded")) {
+			// Postgres binds the ON CONFLICT pseudo-table as lowercase "excluded"
+			result += PostgresUtils::WriteIdentifier("excluded");
 		} else {
 			result += WriteIdentifier(names[i]);
 		}

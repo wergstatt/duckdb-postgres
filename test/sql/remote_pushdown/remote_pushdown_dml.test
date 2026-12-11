@@ -151,6 +151,15 @@ physical_plan	<REGEX>:(?s).*Postgres Query.*ON CONFLICT \("id"\) DO UPDATE SET "
 statement ok
 INSERT INTO s.rp_dml (id, v) VALUES (1, 'conflict') ON CONFLICT (id) DO UPDATE SET v = excluded.v || '_updated', n = rp_dml.n + 100
 
+# Uppercase EXCLUDED is folded to lowercase "excluded" in SET and WHERE
+query II
+EXPLAIN INSERT INTO s.rp_dml (id, v) VALUES (1, 'conflict') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v || '_updated' WHERE EXCLUDED.v <> rp_dml.v
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ON CONFLICT \("id"\) DO UPDATE SET "v" = \("excluded"\."v" \|\| '_updated'\) WHERE \("excluded"\."v" <> "rp_dml"\."v"\).*
+
+statement ok
+INSERT INTO s.rp_dml (id, v) VALUES (1, 'conflict') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v || '_updated' WHERE EXCLUDED.v <> rp_dml.v
+
 statement ok
 INSERT INTO s.rp_dml (id, v) VALUES (2, 'ignored') ON CONFLICT DO NOTHING
 

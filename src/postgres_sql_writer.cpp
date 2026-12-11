@@ -1434,8 +1434,9 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 		require_types(is_number);
 		// Postgres raises an error on underflow / overflow where DuckDB yields 0 / inf
 		auto x = PostgresFloat8(WriteExpression(arg(0)));
-		result = "(CASE WHEN " + x + " < -745.2 THEN CAST(0 AS DOUBLE PRECISION) WHEN " + x + " > 709.79 AND " + x +
-		         " <> 'NaN' THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE exp(" + x + ") END)";
+		result = "(CASE WHEN " + x + " < -745.1332191019411 THEN CAST(0 AS DOUBLE PRECISION) WHEN " + x +
+		         " > 709.782712893384 AND " + x + " <> 'NaN' THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE exp(" + x +
+		         ") END)";
 		return true;
 	}
 	if (name == "pow" || name == "power" || name == "^" || name == "**") {
